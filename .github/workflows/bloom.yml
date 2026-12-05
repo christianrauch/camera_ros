@@ -18,6 +18,7 @@ jobs:
           - {distribution: ubuntu,    version: 24.04, ros: jazzy}
           - {distribution: ubuntu,    version: 26.04, ros: lyrical}
           - {distribution: almalinux, version: 8,     ros: humble}
+          - {distribution: almalinux, version: 10,    ros: lyrical}
 
     container:
       image: ${{ matrix.distribution }}:${{ matrix.version }}
