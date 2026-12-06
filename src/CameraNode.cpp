@@ -1,5 +1,6 @@
 #include "ParameterHandler.hpp"
 #include "format_mapping.hpp"
+#include "jpeg/V4L2JpegEncoder.hpp"
 #include "libcamera_version_utils.hpp"
 #include "pretty_print.hpp"
 #include <algorithm>
@@ -123,6 +124,14 @@ private:
 
   // compression quality parameter
   std::atomic_uint8_t jpeg_quality;
+  bool use_v4l2_jpeg = false;
+  std::mutex jpeg_mutex;
+  std::unique_ptr<V4L2JpegEncoder> jpeg_encoder;
+  std::chrono::steady_clock::time_point retry_jpeg_after {};
+
+  bool
+  encodeHardwareJpeg(const libcamera::FrameBuffer &frame,
+                     std::vector<uint8_t> &jpeg);
 
   void
   selectCamera();
@@ -376,6 +385,14 @@ CameraNode::CameraNode(const rclcpp::NodeOptions &options)
   // camera ID
   camera_id =
     declare_parameter("camera", rclcpp::ParameterValue {}, param_descr_ro.set__dynamic_typing(true));
+
+  rcl_interfaces::msg::ParameterDescriptor backend_description;
+  backend_description.read_only = true;
+  backend_description.description = "JPEG encoder: software or v4l2 (with software fallback)";
+  const auto jpeg_backend = declare_parameter<std::string>("jpeg_backend", "software", backend_description);
+  if (jpeg_backend != "software" && jpeg_backend != "v4l2")
+    throw std::invalid_argument("jpeg_backend must be software or v4l2");
+  use_v4l2_jpeg = jpeg_backend == "v4l2";
 
   // we cannot control the compression rate of the libcamera MJPEG stream
   // ignore "jpeg_quality" parameter for MJPEG streams
@@ -782,6 +799,8 @@ CameraNode::stopCamera()
   for (std::thread &thread : request_threads)
     thread.join();
   request_threads.clear();
+  jpeg_encoder.reset();
+  retry_jpeg_after = {};
 
   // stop camera (fails if the camera has been disconnected)
   if (camera->stop() && !camera_disconnected) {
@@ -895,6 +914,31 @@ CameraNode::requestComplete(libcamera::Request *const request)
   request_condvars.at(request).notify_one();
 }
 
+bool
+CameraNode::encodeHardwareJpeg(const libcamera::FrameBuffer &frame, std::vector<uint8_t> &jpeg)
+{
+  std::lock_guard lock(jpeg_mutex);
+  if (std::chrono::steady_clock::now() < retry_jpeg_after)
+    return false;
+  const bool first_frame = !jpeg_encoder;
+  const auto &config = stream->configuration();
+  try {
+    if (first_frame)
+      jpeg_encoder = std::make_unique<V4L2JpegEncoder>(config);
+    jpeg_encoder->encode(frame, jpeg_quality, jpeg);
+    if (first_frame)
+      RCLCPP_INFO_STREAM(get_logger(), "JPEG encoder v4l2: " << jpeg_encoder->device()
+                                                             << ", " << config.toString() << " DMA-BUF -> JPEG");
+    return true;
+  }
+  catch (const std::exception &e) {
+    RCLCPP_WARN_STREAM(get_logger(), "JPEG encoder v4l2 failed, using software: " << e.what());
+    jpeg_encoder.reset();
+    retry_jpeg_after = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    return false;
+  }
+}
+
 void
 CameraNode::process(libcamera::Request *const request)
 {
@@ -969,24 +1013,42 @@ CameraNode::process(libcamera::Request *const request)
       // prepare image messages
       const libcamera::StreamConfiguration &cfg = stream->configuration();
 
-      auto msg_img = std::make_unique<sensor_msgs::msg::Image>();
-      auto msg_img_compressed = std::make_unique<sensor_msgs::msg::CompressedImage>();
+      const bool want_raw = pub_image->get_subscription_count() != 0;
+      const bool want_jpeg = pub_image_compressed->get_subscription_count() != 0;
+      std::unique_ptr<sensor_msgs::msg::Image> msg_img;
+      std::unique_ptr<sensor_msgs::msg::CompressedImage> msg_img_compressed;
       bool frame_valid = true;
 
       if (format_type(cfg.pixelFormat) == FormatType::RAW) {
         // raw uncompressed image
         assert(buffer_info[buffer].size == bytesused);
-        msg_img->header = hdr;
-        msg_img->width = cfg.size.width;
-        msg_img->height = cfg.size.height;
-        msg_img->step = cfg.stride;
-        msg_img->encoding = get_ros_encoding(cfg.pixelFormat);
-        msg_img->is_bigendian = (__BYTE_ORDER__ == __ORDER_BIG_ENDIAN__);
-        msg_img->data.resize(buffer_info[buffer].size);
-        memcpy(msg_img->data.data(), buffer_info[buffer].data, buffer_info[buffer].size);
+        if (want_jpeg)
+          msg_img_compressed = std::make_unique<sensor_msgs::msg::CompressedImage>();
+        const bool hardware_jpeg = want_jpeg && use_v4l2_jpeg &&
+                                   encodeHardwareJpeg(*buffer, msg_img_compressed->data);
+        if (hardware_jpeg) {
+          msg_img_compressed->header = hdr;
+          msg_img_compressed->format = "jpg";
+        }
+        if (use_v4l2_jpeg && !want_jpeg) {
+          std::lock_guard lock(jpeg_mutex);
+          jpeg_encoder.reset();
+        }
+        // The encoder imports the libcamera buffer. Copy pixels only for a
+        // raw subscriber or for the software encoder.
+        if (want_raw || (want_jpeg && !hardware_jpeg)) {
+          msg_img = std::make_unique<sensor_msgs::msg::Image>();
+          msg_img->header = hdr;
+          msg_img->width = cfg.size.width;
+          msg_img->height = cfg.size.height;
+          msg_img->step = cfg.stride;
+          msg_img->encoding = get_ros_encoding(cfg.pixelFormat);
+          msg_img->is_bigendian = (__BYTE_ORDER__ == __ORDER_BIG_ENDIAN__);
+          msg_img->data.resize(buffer_info[buffer].size);
+          memcpy(msg_img->data.data(), buffer_info[buffer].data, buffer_info[buffer].size);
+        }
 
-        // compress to jpeg
-        if (pub_image_compressed->get_subscription_count()) {
+        if (want_jpeg && !hardware_jpeg) {
           try {
             compressImageMsg(*msg_img, *msg_img_compressed,
                              {cv::IMWRITE_JPEG_QUALITY, jpeg_quality});
@@ -1006,15 +1068,17 @@ CameraNode::process(libcamera::Request *const request)
                                       "received empty compressed frame, skipping");
           frame_valid = false;
         }
-        else {
+        else if (want_jpeg || want_raw) {
           assert(bytesused <= buffer_info[buffer].size);
+          msg_img_compressed = std::make_unique<sensor_msgs::msg::CompressedImage>();
           msg_img_compressed->header = hdr;
           msg_img_compressed->format = get_ros_encoding(cfg.pixelFormat);
           msg_img_compressed->data.resize(bytesused);
           memcpy(msg_img_compressed->data.data(), buffer_info[buffer].data, bytesused);
 
           // decompress into raw rgb8 image
-          if (pub_image->get_subscription_count()) {
+          if (want_raw) {
+            msg_img = std::make_unique<sensor_msgs::msg::Image>();
             try {
               cv_bridge::toCvCopy(*msg_img_compressed, "rgb8")->toImageMsg(*msg_img);
             }
@@ -1035,8 +1099,10 @@ CameraNode::process(libcamera::Request *const request)
       }
 
       if (frame_valid) {
-        pub_image->publish(std::move(msg_img));
-        pub_image_compressed->publish(std::move(msg_img_compressed));
+        if (want_raw && msg_img)
+          pub_image->publish(std::move(msg_img));
+        if (want_jpeg && msg_img_compressed && !msg_img_compressed->data.empty())
+          pub_image_compressed->publish(std::move(msg_img_compressed));
 
         sensor_msgs::msg::CameraInfo ci = cim.getCameraInfo();
         ci.header = hdr;
